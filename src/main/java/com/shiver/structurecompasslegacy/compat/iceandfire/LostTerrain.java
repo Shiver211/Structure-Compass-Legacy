@@ -1,12 +1,14 @@
 package com.shiver.structurecompasslegacy.compat.iceandfire;
 
-import java.util.Collections;
 import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.BiPredicate;
 
-import com.shiver.structurecompasslegacy.simulation.SimulationWorld;
 import com.shiver.structurecompasslegacy.simulation.VanillaBiomeSafety;
 import net.minecraft.entity.EnumCreatureType;
 import net.minecraft.init.Biomes;
@@ -15,6 +17,10 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.world.World;
 import net.minecraft.world.biome.Biome;
+import net.minecraft.world.biome.BiomeHills;
+import net.minecraft.world.biome.BiomeSavannaMutated;
+import net.minecraft.world.biome.BiomeSwamp;
+import net.minecraft.world.biome.BiomeTaiga;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.ChunkPrimer;
 import net.minecraft.world.gen.ChunkGeneratorSettings;
@@ -25,19 +31,38 @@ import net.minecraftforge.fml.relauncher.ReflectionHelper;
  * Partial generator: a rejected chunk invalidates the whole candidate, including cross-chunk checks.
  */
 final class LostTerrain implements IChunkGenerator {
-    // Many BOP biomes inherit Biome's read-only implementation unchanged. An override
-    // (e.g. mesa's seed-dependent clay bands) is not safe merely because the world is private.
-    private static final ClassValue<Boolean> VANILLA_SURFACE = new ClassValue<Boolean>() {
+    // Audited genTerrainBlocks overrides that never mutate shared biome or static state.
+    private static final Set<String> READ_ONLY_SURFACE_OWNERS = new HashSet<>(Arrays.asList(
+        "biomesoplenty.common.biome.overworld.BOPOverworldBiome",
+        "biomesoplenty.common.biome.overworld.BiomeGenMangrove",
+        "suike.suikecherry.world.biome.biomes.BiomeBase"));
+
+    // Audited overrides that only swap opaque top/filler blocks and delegate to generateBiomeTerrain;
+    // skipping them for Cyclops leaves fill()'s solid/water/air geometry identical without mutating shared biomes.
+    private static final Set<String> OPAQUE_SWAP_SURFACE_OWNERS = new HashSet<>(Arrays.asList(
+        BiomeHills.class.getName(),
+        BiomeTaiga.class.getName(),
+        BiomeSavannaMutated.class.getName(),
+        "biomesoplenty.common.biome.overworld.BiomeGenBambooForest",
+        "biomesoplenty.common.biome.overworld.BiomeGenChaparral",
+        "biomesoplenty.common.biome.overworld.BiomeGenColdDesert",
+        "biomesoplenty.common.biome.overworld.BiomeGenOvergrownCliffs",
+        "biomesoplenty.common.biome.overworld.BiomeGenRedwoodForest",
+        "biomesoplenty.common.biome.overworld.BiomeGenShield",
+        "biomesoplenty.common.biome.overworld.BiomeGenXericShrubland",
+        "vibrantjourneys.biomes.BiomeRedwoods",
+        "lykrast.defiledlands.common.world.biome.BiomeHillsDefiled"));
+
+    private static final ClassValue<Class<?>> SURFACE_OWNER = new ClassValue<Class<?>>() {
         final Method surface = ReflectionHelper.findMethod(Biome.class, "genTerrainBlocks", "func_180622_a",
             World.class, Random.class, ChunkPrimer.class, int.class, int.class, double.class);
 
         @Override
-        protected Boolean computeValue(Class<?> type) {
+        protected Class<?> computeValue(Class<?> type) {
             try {
-                return type.getMethod(surface.getName(), surface.getParameterTypes()).getDeclaringClass() ==
-                    Biome.class;
+                return type.getMethod(surface.getName(), surface.getParameterTypes()).getDeclaringClass();
             } catch (NoSuchMethodException e) {
-                return false;
+                return null;
             }
         }
     };
@@ -48,32 +73,47 @@ final class LostTerrain implements IChunkGenerator {
         }
     }
 
-    private final SimulationWorld world;
+    private final World world;
     private final LostWilderness layout;
+    private final boolean cyclops;
     private final BiPredicate<Integer, Integer> generated;
     private final ChunkGeneratorSettings settings = new ChunkGeneratorSettings.Factory().build();
 
-    LostTerrain(SimulationWorld world, LostWilderness layout, BiPredicate<Integer, Integer> generated) {
+    LostTerrain(World world, LostWilderness layout, BiPredicate<Integer, Integer> generated,
+            boolean cyclops) {
         this.world = world;
         this.layout = layout;
         this.generated = generated;
+        this.cyclops = cyclops;
         world.setSeaLevel(63);
     }
 
     @Override
     public Chunk generateChunk(int x, int z) {
-        if (generated.test(x, z) || !layout.wilderness(x, z)) {
+        if (generated.test(x, z) || !(cyclops ? layout.cyclopsTerrain(x, z) : layout.wilderness(x, z))) {
             throw new UnknownChunk();
         }
         // BiomeInfo in 3.0.0 samples one chunk WEST of vanilla's density window.
         Biome[] coarse = world.getBiomeProvider().getBiomesForGeneration(null, (x - 1) * 4 - 2, z * 4 - 2, 10, 10);
-        if (bridgeBiome(coarse[54]) || bridgeBiome(coarse[55]) || bridgeBiome(coarse[56])) {
+        // Cyclops uses the natural surface as a forecast and checks the four corners separately.
+        if (!cyclops && (bridgeBiome(coarse[54]) || bridgeBiome(coarse[55]) || bridgeBiome(coarse[56]))) {
             throw new UnknownChunk();
         }
         Biome[] biomes = world.getBiomeProvider().getBiomes(null, x * 16, z * 16, 16, 16);
-        for (Biome b : biomes) {
-            if (!VanillaBiomeSafety.supports(b) && !VANILLA_SURFACE.get(b.getClass())) {
-                throw new UnknownChunk();
+        if (cyclops) {
+            for (int dx = 0; dx < 16; dx++) {
+                for (int dz = 0; dz < 16; dz++) {
+                    Biome b = biomes[dz + dx * 16];
+                    if (isCyclopsProbe(dx, dz) && !readOnlySurface(b) && !preservesHeightAndAir(b)) {
+                        throw new UnknownChunk();
+                    }
+                }
+            }
+        } else {
+            for (Biome b : biomes) {
+                if (!readOnlySurface(b)) {
+                    throw new UnknownChunk();
+                }
             }
         }
         ChunkPrimer primer = new ChunkPrimer();
@@ -84,7 +124,10 @@ final class LostTerrain implements IChunkGenerator {
         for (int dx = 0; dx < 16; dx++) {
             for (int dz = 0; dz < 16; dz++) {
                 int i = dz + dx * 16;
-                biomes[i].genTerrainBlocks(world, rand, primer, x * 16 + dx, z * 16 + dz, noise[i]);
+                Biome b = biomes[i];
+                if (!cyclops || readOnlySurface(b)) {
+                    b.genTerrainBlocks(world, rand, primer, x * 16 + dx, z * 16 + dz, noise[i]);
+                }
             }
         }
         if (layout.caves != null) {
@@ -99,6 +142,30 @@ final class LostTerrain implements IChunkGenerator {
         }
         chunk.generateSkylightMap();
         return chunk;
+    }
+
+    private static boolean readOnlySurface(Biome biome) {
+        if (VanillaBiomeSafety.supports(biome)) {
+            return true;
+        }
+        Class<?> type = biome.getClass();
+        Class<?> owner = SURFACE_OWNER.get(type);
+        if (owner == null) {
+            return false;
+        }
+        // PVJ's willow swamp only overrides decoration and colors, not the vanilla swamp surface method.
+        return owner == Biome.class
+            || READ_ONLY_SURFACE_OWNERS.contains(owner.getName())
+            || owner == BiomeSwamp.class && type.getName().equals("vibrantjourneys.biomes.BiomeWillowSwamp");
+    }
+
+    private static boolean preservesHeightAndAir(Biome biome) {
+        Class<?> owner = SURFACE_OWNER.get(biome.getClass());
+        return owner != null && OPAQUE_SWAP_SURFACE_OWNERS.contains(owner.getName());
+    }
+
+    private static boolean isCyclopsProbe(int dx, int dz) {
+        return (dx == 8 && dz == 8) || (dx == 2 || dx == 14) && (dz == 2 || dz == 14);
     }
 
     private static boolean bridgeBiome(Biome b) {

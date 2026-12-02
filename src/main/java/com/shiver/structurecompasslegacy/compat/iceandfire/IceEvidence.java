@@ -1,5 +1,7 @@
 package com.shiver.structurecompasslegacy.compat.iceandfire;
 
+import java.lang.reflect.Field;
+
 import com.shiver.structurecompasslegacy.compat.ModFields;
 import com.shiver.structurecompasslegacy.compat.ModMethod;
 
@@ -13,9 +15,9 @@ import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.WorldServer;
+import net.minecraft.world.biome.Biome;
 import net.minecraft.world.chunk.Chunk;
-
-import java.lang.reflect.Field;
+import net.minecraftforge.common.BiomeDictionary;
 
 /**
  * Only reads already loaded chunks. Unopened loot tables are inspected without rolling the loot.
@@ -61,11 +63,9 @@ final class IceEvidence {
             if (!inColumn(last, center) && prediction == null) {
                 return null;
             }
-            net.minecraft.world.biome.Biome b = chunk.getBiome(center, world.getBiomeProvider());
-            if (!net.minecraftforge.common.BiomeDictionary.hasType(b,
-                net.minecraftforge.common.BiomeDictionary.Type.OCEAN)
-                || net.minecraftforge.common.BiomeDictionary.hasType(b,
-                net.minecraftforge.common.BiomeDictionary.Type.COLD)) {
+            Biome b = chunk.getBiome(center, world.getBiomeProvider());
+            if (!BiomeDictionary.hasType(b, BiomeDictionary.Type.OCEAN)
+                || BiomeDictionary.hasType(b, BiomeDictionary.Type.COLD)) {
                 return null;
             }
             int stone = 0, moss = 0;
@@ -83,6 +83,13 @@ final class IceEvidence {
                 }
             }
             return moss > 0 && stone >= 3 ? center.up(y) : null;
+        }
+        if (kind == IceLandmark.CYCLOPS_CAVE
+            && BiomeDictionary.hasType(chunk.getBiome(center, world.getBiomeProvider()), BiomeDictionary.Type.BEACH)) {
+            BlockPos cave = IceFootprint.findCyclops(chunk, center);
+            if (cave != null) {
+                return cave;
+            }
         }
         for (TileEntity te : chunk.getTileEntityMap().values()) {
             BlockPos pos = te.getPos();
@@ -103,6 +110,9 @@ final class IceEvidence {
             ResourceLocation loot = ((TileEntityChest) te).getLootTable();
             if (loot == null || !"iceandfire".equals(loot.getNamespace())) {
                 continue;
+            }
+            if (kind == IceLandmark.CYCLOPS_CAVE && kind.id.equals(loot.getPath())) {
+                return pos;
             }
             if (kind.material != null && !kind.roost()) {
                 // Roosts use the female cave table too. Only the male table is unique to a den.

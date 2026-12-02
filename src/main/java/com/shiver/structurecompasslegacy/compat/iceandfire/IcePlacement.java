@@ -106,11 +106,19 @@ final class IcePlacement {
         return predict(kind, b, p, tomb, false, 0, null);
     }
 
+    BlockPos predictSaved(IceLandmark kind, Biome b, BlockPos p) {
+        BlockPos found = predict(kind, b, p, null, true, 0, null);
+        if (found == null && structures && flag("spawnGorgons") && rules(b).beach) {
+            found = predict(kind, b, p, null, true, SKIP_GORGON, null);
+        }
+        return found;
+    }
+
     boolean competes(IceLandmark kind, Biome targetBiome, Biome otherBiome, BlockPos other) {
         // 邻近候选不能用当前 last 排除：探索过程中 last 会被别的区块改变。
         Rules b = rules(otherBiome);
         int options = structures && flag("spawnGorgons") && b.beach ? SKIP_GORGON : 0;
-        if (kind != SIREN_ISLAND) {
+        if (kind != SIREN_ISLAND && kind != CYCLOPS_CAVE) {
             if (flag("generateWanderingCyclops") && b.plains) {
                 options |= SKIP_CYCLOPS;
             }
@@ -188,6 +196,9 @@ final class IcePlacement {
         long dx = (long) p.getX() - spawn.getX(), dz = (long) p.getZ() - spawn.getZ();
         int limit = integer("dangerousWorldGenDistanceLimit");
         boolean far = dx * dx + dz * dz > (double) (limit * limit);
+        if (targetBiome == null && kind == CYCLOPS_CAVE && !far) {
+            return null;
+        }
         Rules rules = rules(b);
         boolean beach = rules.beach, ocean = rules.ocean, cold = rules.cold, snowy = rules.snowy;
         boolean swamp = rules.swamp, jungle = rules.jungle, savanna = rules.savanna;
@@ -207,14 +218,20 @@ final class IcePlacement {
         if (kind == SIREN_ISLAND) {
             return null;
         }
-        // Not a search target, but its roll advances the RNG before the dragon and mausoleum rolls.
-        if (far && beach && flag("generateCyclopsCaves") && roll(r, "spawnCyclopsCaveChance")
-            && structures) {
-            return interrupted(kind, targetBiome, b, p, "lastCyclopsCave");
+        if (far && beach && flag(CYCLOPS_CAVE.setting) && roll(r, "spawnCyclopsCaveChance") && structures) {
+            if (kind == CYCLOPS_CAVE) {
+                return clear(kind.last, p, ignoreSpacing) ? p : null;
+            }
+            return interrupted(kind, targetBiome, b, p, CYCLOPS_CAVE.last);
         }
-        if ((skipped & SKIP_CYCLOPS) == 0 && far && rules.plains && flag("generateWanderingCyclops")
-            && (!clear("lastCyclopsCave", p, ignoreSpacing) || roll(r, "spawnWanderingCyclopsChance"))) {
-            return interrupted(kind, targetBiome, b, p, "lastCyclopsCave");
+        boolean wandering = far && wanderingCyclops(rules);
+        if (kind == CYCLOPS_CAVE) {
+            // 游荡独眼巨人只会影响间距，不是罗盘的定位目标。
+            return targetBiome != null && wandering && roll(r, "spawnWanderingCyclopsChance") ? p : null;
+        }
+        if ((skipped & SKIP_CYCLOPS) == 0 && wandering
+            && (!clear(CYCLOPS_CAVE.last, p, ignoreSpacing) || roll(r, "spawnWanderingCyclopsChance"))) {
+            return interrupted(kind, targetBiome, b, p, CYCLOPS_CAVE.last);
         }
         if ((skipped & SKIP_PIXIES) == 0 && far && structures && flag("spawnPixies")) {
             if (rules.pixie && (!clear("lastPixieVillage", p, ignoreSpacing) || roll(r, "spawnPixiesChance"))) {
@@ -356,7 +373,7 @@ final class IcePlacement {
         if (targetBiome == null) {
             return null;
         }
-        // 前置结构内部消耗未知随机数时，邻近点仍可能有龙洞，不能当作不存在。
+        // 前置结构消耗未知随机数时，不能排除其后的同类生成或共享间距分支。
         return eligibleFamily(kind, otherBiome) || affectsPrefix(kind, targetBiome, field) ? p : null;
     }
 
@@ -371,9 +388,8 @@ final class IcePlacement {
         if (SIREN_ISLAND.last.equals(field)) {
             return structures && flag("generateSirenIslands") && b.ocean && !b.cold;
         }
-        if ("lastCyclopsCave".equals(field)) {
-            return structures && flag("generateCyclopsCaves") && b.beach
-                || flag("generateWanderingCyclops") && b.plains;
+        if (CYCLOPS_CAVE.last.equals(field)) {
+            return structures && flag(CYCLOPS_CAVE.setting) && b.beach || wanderingCyclops(b);
         }
         if ("lastPixieVillage".equals(field)) {
             return structures && flag("spawnPixies") && b.pixie;
@@ -383,6 +399,9 @@ final class IcePlacement {
     }
 
     private boolean eligibleFamily(IceLandmark kind, Biome biome) {
+        if (kind == CYCLOPS_CAVE) {
+            return eligible(kind, biome) || wanderingCyclops(rules(biome));
+        }
         if (kind.material == null) {
             return eligible(kind, biome);
         }
@@ -406,6 +425,8 @@ final class IcePlacement {
                 return b.lightning;
             case SIREN_ISLAND:
                 return b.ocean && !b.cold;
+            case CYCLOPS_CAVE:
+                return b.beach;
             case MAUSOLEUM:
                 return b.ice;
             default:
@@ -415,6 +436,10 @@ final class IcePlacement {
 
     private Rules rules(Biome biome) {
         return biomeRules.computeIfAbsent(biome, Rules::new);
+    }
+
+    private boolean wanderingCyclops(Rules rules) {
+        return rules.plains && flag("generateWanderingCyclops");
     }
 
     private final class Rules {

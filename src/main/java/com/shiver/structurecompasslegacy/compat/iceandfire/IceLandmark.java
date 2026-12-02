@@ -10,6 +10,7 @@ enum IceLandmark {
     ICE_CAVE("generateDragonDens", "lastDragonCave", "frozen"),
     LIGHTNING_CAVE("generateDragonDens", "lastDragonCave", "crackled"),
     SIREN_ISLAND("generateSirenIslands", "lastSirenIsland", null),
+    CYCLOPS_CAVE("generateCyclopsCaves", "lastCyclopsCave", null),
     MAUSOLEUM("generateMausoleums", "lastMausoleum", null);
 
     final String id = name().toLowerCase(Locale.ROOT);

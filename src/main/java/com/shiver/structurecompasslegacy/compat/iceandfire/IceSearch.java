@@ -19,6 +19,7 @@ import net.minecraft.block.BlockLeaves;
 import net.minecraft.block.BlockLiquid;
 import net.minecraft.block.BlockLog;
 import net.minecraft.block.state.IBlockState;
+import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.util.math.BlockPos;
@@ -56,7 +57,7 @@ final class IceSearch extends ChunkSearchTask {
                     lostBiomes = new BiomeProvider(new WorldInfo(context.source.getWorldInfo()));
                 }
                 if (lostBiomes != null && needsWilderness()) {
-                    wilderness = LostWilderness.match(context.source);
+                    wilderness = LostWilderness.match(context.source, kind == IceLandmark.CYCLOPS_CAVE);
                 }
             }
         }
@@ -124,7 +125,8 @@ final class IceSearch extends ChunkSearchTask {
 
     private SearchTarget predicted(Biome biome, BlockPos center, BlockPos candidate, BlockPos position) {
         SearchTarget target = new SearchTarget(position);
-        if (kind == IceLandmark.SIREN_ISLAND || kind.material != null && !kind.roost()) {
+        if (kind == IceLandmark.SIREN_ISLAND || kind == IceLandmark.CYCLOPS_CAVE
+            || kind.material != null && !kind.roost()) {
             stability = new IceStability(placement, kind, biome, center, candidate, target);
         }
         return target;
@@ -150,6 +152,7 @@ final class IceSearch extends ChunkSearchTask {
         if (!placement.mayPredict(kind, cx, cz)) {
             return null;
         }
+        Biome biome;
         try (SimulationScope ignored = SimulationScope.enter()) {
             if (terrain && simulation == null) {
                 simulation = new SimulationSession(context.source);
@@ -157,13 +160,22 @@ final class IceSearch extends ChunkSearchTask {
             if (biomes == null) {
                 biomes = new IceBiomes(terrain ? simulation.world().getBiomeProvider() : lostBiomes);
             }
-            Biome biome = biomes.at(cx, cz);
+            biome = biomes.at(cx, cz);
+        }
+        if (context.source.isChunkGeneratedAt(cx, cz)) {
+            if (kind == IceLandmark.CYCLOPS_CAVE && placement.predictSaved(kind, biome, center) != null) {
+                BlockPos found = inspectSavedCyclops(cx, cz, center);
+                return found == null ? null : new SearchTarget(found);
+            }
+            return null;
+        }
+        try (SimulationScope ignored = SimulationScope.enter()) {
             IcePlacement.MausoleumRoll tomb = kind == IceLandmark.MAUSOLEUM ? new IcePlacement.MausoleumRoll() : null;
             BlockPos candidate = placement.predict(kind, biome, center, tomb);
-            if (candidate == null || context.source.isChunkGeneratedAt(cx, cz)) {
+            if (candidate == null) {
                 return null;
             }
-            if (wilderness != null && !wilderness.wilderness(cx, cz)) {
+            if (wilderness != null && kind != IceLandmark.CYCLOPS_CAVE && !wilderness.wilderness(cx, cz)) {
                 // 城市、桥路和铁路可能抬高海洋表面，不能沿用塞壬岛的海平面导航高度。
                 return null;
             }
@@ -173,14 +185,20 @@ final class IceSearch extends ChunkSearchTask {
                 return predicted(biome, center, candidate,
                     kind == IceLandmark.ICE_CAVE ? candidate : candidate.up(context.source.getSeaLevel()));
             }
-            if (simulation == null) {
-                simulation = new SimulationSession(context.source,
-                    w -> new LostTerrain(w, wilderness, context.source::isChunkGeneratedAt));
-            }
+            ensureSimulation();
             simulation.beginCandidate();
             SimulationWorld world = simulation.world();
             world.getChunk(cx, cz);
             BlockPos surface = world.getHeight(candidate);
+            if (kind == IceLandmark.CYCLOPS_CAVE) {
+                if ((wilderness != null && !wilderness.cyclopsSurface(surface))
+                    || !world.getBlockState(surface.down()).isOpaqueCube()
+                    || !IceFootprint.clearCyclops(surface,
+                        pos -> (wilderness != null && !wilderness.cyclopsCorner(pos)) || world.isAirBlock(pos))) {
+                    return null;
+                }
+                return predicted(biome, center, candidate, surface);
+            }
             if (kind.material != null && !kind.roost()) {
                 if (kind != IceLandmark.ICE_CAVE && world.canBlockSeeSky(candidate)) {
                     return null;
@@ -214,6 +232,34 @@ final class IceSearch extends ChunkSearchTask {
             return predicted(biome, center, candidate, surface);
         } catch (LostTerrain.UnknownChunk ignored) {
             return null;
+        }
+    }
+
+    private void ensureSimulation() {
+        if (simulation != null) {
+            return;
+        }
+        if (terrain) {
+            simulation = new SimulationSession(context.source);
+        } else {
+            simulation = new SimulationSession(context.source, w -> new LostTerrain(
+                w, wilderness, context.source::isChunkGeneratedAt, kind == IceLandmark.CYCLOPS_CAVE));
+        }
+    }
+
+    private BlockPos inspectSavedCyclops(int cx, int cz, BlockPos center) {
+        NBTTagCompound level = IceSavedChunk.readLevel(context.source, cx, cz);
+        if (level == null || !level.getBoolean("TerrainPopulated")) {
+            return null;
+        }
+        BlockPos chest = IceSavedChunk.findCyclopsChest(level);
+        if (chest != null) {
+            return chest;
+        }
+        try (SimulationScope ignored = SimulationScope.enter()) {
+            ensureSimulation();
+            Chunk saved = IceSavedChunk.decodeBlocks(context.source, simulation.world(), level);
+            return saved == null ? null : IceFootprint.findCyclops(saved, center);
         }
     }
 
