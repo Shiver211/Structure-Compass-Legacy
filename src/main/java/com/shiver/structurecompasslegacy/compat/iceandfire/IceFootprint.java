@@ -11,10 +11,19 @@ final class IceFootprint {
     private IceFootprint() {
     }
 
+    static BlockPos[] cyclopsProbes(BlockPos surface) {
+        return new BlockPos[] {
+            surface.add(-10, -3, -10),
+            surface.add(-10, -3, 10),
+            surface.add(10, -3, -10),
+            surface.add(10, -3, 10)
+        };
+    }
+
     static boolean clearCyclops(BlockPos surface, Predicate<BlockPos> isAir) {
         // 洞穴生成器会在离中心 10 格的四个角、地表下 3 格检查是否为空气。
-        for (int dx = -10; dx <= 10; dx += 20) {
-            if (isAir.test(surface.add(dx, -3, -10)) || isAir.test(surface.add(dx, -3, 10))) {
+        for (BlockPos probe : cyclopsProbes(surface)) {
+            if (isAir.test(probe)) {
                 return false;
             }
         }
@@ -45,10 +54,23 @@ final class IceFootprint {
         return null;
     }
 
-    static boolean clearTomb(BlockPos ground, EnumFacing face, BlockPos size, Predicate<BlockPos> dread) {
+    static BlockPos[] tombProbes(BlockPos ground, EnumFacing face, BlockPos size) {
         int x = size.getX() / 2, z = size.getZ() / 2;
         BlockPos corner = ground.offset(face, z).offset(face.rotateYCCW(), x);
-        return !dread.test(corner.offset(face, z)) && !dread.test(corner.offset(face, -z))
-            && !dread.test(corner.offset(face.rotateY(), x)) && !dread.test(corner.offset(face.rotateYCCW(), x));
+        return new BlockPos[] {
+            corner.offset(face, z),
+            corner.offset(face, -z),
+            corner.offset(face.rotateY(), x),
+            corner.offset(face.rotateYCCW(), x)
+        };
+    }
+
+    static boolean clearTomb(BlockPos ground, EnumFacing face, BlockPos size, Predicate<BlockPos> dread) {
+        for (BlockPos probe : tombProbes(ground, face, size)) {
+            if (dread.test(probe)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

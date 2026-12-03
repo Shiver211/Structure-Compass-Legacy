@@ -78,6 +78,7 @@ final class LostTerrain implements IChunkGenerator {
     private final boolean cyclops;
     private final BiPredicate<Integer, Integer> generated;
     private final ChunkGeneratorSettings settings = new ChunkGeneratorSettings.Factory().build();
+    private Chunk prepared;
 
     LostTerrain(World world, LostWilderness layout, BiPredicate<Integer, Integer> generated,
             boolean cyclops) {
@@ -88,60 +89,108 @@ final class LostTerrain implements IChunkGenerator {
         world.setSeaLevel(63);
     }
 
+    ChunkBuild beginBuild(int x, int z) {
+        prepared = null;
+        return new ChunkBuild(x, z);
+    }
+
+    void clearPrepared() {
+        prepared = null;
+    }
+
     @Override
     public Chunk generateChunk(int x, int z) {
-        if (generated.test(x, z) || !(cyclops ? layout.cyclopsTerrain(x, z) : layout.wilderness(x, z))) {
-            throw new UnknownChunk();
+        if (prepared != null && prepared.x == x && prepared.z == z) {
+            Chunk ready = prepared;
+            prepared = null;
+            return ready;
         }
-        // BiomeInfo in 3.0.0 samples one chunk WEST of vanilla's density window.
-        Biome[] coarse = world.getBiomeProvider().getBiomesForGeneration(null, (x - 1) * 4 - 2, z * 4 - 2, 10, 10);
-        // Cyclops uses the natural surface as a forecast and checks the four corners separately.
-        if (!cyclops && (bridgeBiome(coarse[54]) || bridgeBiome(coarse[55]) || bridgeBiome(coarse[56]))) {
-            throw new UnknownChunk();
+        ChunkBuild build = new ChunkBuild(x, z);
+        while (!build.step()) {
+            // 同步调用路径（如未预分步的回退）一次性跑完。
         }
-        Biome[] biomes = world.getBiomeProvider().getBiomes(null, x * 16, z * 16, 16, 16);
-        if (cyclops) {
-            for (int dx = 0; dx < 16; dx++) {
-                for (int dz = 0; dz < 16; dz++) {
-                    Biome b = biomes[dz + dx * 16];
-                    if (isCyclopsProbe(dx, dz) && !readOnlySurface(b) && !preservesHeightAndAir(b)) {
+        Chunk ready = prepared;
+        prepared = null;
+        return ready;
+    }
+
+    final class ChunkBuild {
+        final int x;
+        final int z;
+        private int stage;
+        private Biome[] biomes;
+        private ChunkPrimer primer;
+
+        ChunkBuild(int x, int z) {
+            this.x = x;
+            this.z = z;
+        }
+
+        boolean step() {
+            if (stage == 0) {
+                buildSurface();
+                stage = layout.caves != null ? 1 : 2;
+                return false;
+            }
+            if (stage == 1) {
+                layout.caves.generate(world, x, z, primer);
+                stage = 2;
+                return false;
+            }
+            if (layout.ravines != null) {
+                layout.ravines.generate(world, x, z, primer);
+            }
+            Chunk chunk = new Chunk(world, primer, x, z);
+            for (int i = 0; i < 256; i++) {
+                chunk.getBiomeArray()[i] = (byte) Biome.getIdForBiome(biomes[i]);
+            }
+            chunk.generateSkylightMap();
+            prepared = chunk;
+            return true;
+        }
+
+        private void buildSurface() {
+            if (generated.test(x, z) || !(cyclops ? layout.cyclopsTerrain(x, z) : layout.wilderness(x, z))) {
+                throw new UnknownChunk();
+            }
+            // BiomeInfo in 3.0.0 samples one chunk WEST of vanilla's density window.
+            Biome[] coarse = world.getBiomeProvider().getBiomesForGeneration(null, (x - 1) * 4 - 2, z * 4 - 2, 10, 10);
+            // Cyclops uses the natural surface as a forecast and checks the four corners separately.
+            if (!cyclops && (bridgeBiome(coarse[54]) || bridgeBiome(coarse[55]) || bridgeBiome(coarse[56]))) {
+                throw new UnknownChunk();
+            }
+            biomes = world.getBiomeProvider().getBiomes(null, x * 16, z * 16, 16, 16);
+            if (cyclops) {
+                for (int dx = 0; dx < 16; dx++) {
+                    for (int dz = 0; dz < 16; dz++) {
+                        Biome b = biomes[dz + dx * 16];
+                        if (isCyclopsProbe(dx, dz) && !readOnlySurface(b) && !preservesHeightAndAir(b)) {
+                            throw new UnknownChunk();
+                        }
+                    }
+                }
+            } else {
+                for (Biome b : biomes) {
+                    if (!readOnlySurface(b)) {
                         throw new UnknownChunk();
                     }
                 }
             }
-        } else {
-            for (Biome b : biomes) {
-                if (!readOnlySurface(b)) {
-                    throw new UnknownChunk();
+            primer = new ChunkPrimer();
+            fill(primer, density(x, z, coarse));
+            double[] noise = layout.surface.getRegion(null, x * 16, z * 16, 16, 16, 0.0625, 0.0625, 1);
+            // generate() reseeds before explosions/debris; neither consumes a draw in admitted chunks.
+            Random rand = new Random(x * 257017164707L + z * 101754694003L);
+            for (int dx = 0; dx < 16; dx++) {
+                for (int dz = 0; dz < 16; dz++) {
+                    int i = dz + dx * 16;
+                    Biome b = biomes[i];
+                    if (!cyclops || readOnlySurface(b)) {
+                        b.genTerrainBlocks(world, rand, primer, x * 16 + dx, z * 16 + dz, noise[i]);
+                    }
                 }
             }
         }
-        ChunkPrimer primer = new ChunkPrimer();
-        fill(primer, density(x, z, coarse));
-        double[] noise = layout.surface.getRegion(null, x * 16, z * 16, 16, 16, 0.0625, 0.0625, 1);
-        // generate() reseeds before explosions/debris; neither consumes a draw in admitted chunks.
-        Random rand = new Random(x * 257017164707L + z * 101754694003L);
-        for (int dx = 0; dx < 16; dx++) {
-            for (int dz = 0; dz < 16; dz++) {
-                int i = dz + dx * 16;
-                Biome b = biomes[i];
-                if (!cyclops || readOnlySurface(b)) {
-                    b.genTerrainBlocks(world, rand, primer, x * 16 + dx, z * 16 + dz, noise[i]);
-                }
-            }
-        }
-        if (layout.caves != null) {
-            layout.caves.generate(world, x, z, primer);
-        }
-        if (layout.ravines != null) {
-            layout.ravines.generate(world, x, z, primer);
-        }
-        Chunk chunk = new Chunk(world, primer, x, z);
-        for (int i = 0; i < 256; i++) {
-            chunk.getBiomeArray()[i] = (byte) Biome.getIdForBiome(biomes[i]);
-        }
-        chunk.generateSkylightMap();
-        return chunk;
     }
 
     private static boolean readOnlySurface(Biome biome) {

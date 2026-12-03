@@ -2,6 +2,7 @@ package com.shiver.structurecompasslegacy.compat.iceandfire;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Random;
 import java.util.Set;
@@ -10,6 +11,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.gen.MapGenBase;
 import net.minecraft.world.gen.MapGenCaves;
@@ -17,6 +19,7 @@ import net.minecraft.world.gen.MapGenRavine;
 import net.minecraft.world.gen.NoiseGeneratorOctaves;
 import net.minecraft.world.gen.NoiseGeneratorPerlin;
 import net.minecraftforge.event.terraingen.InitMapGenEvent;
+import net.minecraftforge.fml.relauncher.ReflectionHelper;
 
 /**
  * Read-only input from Lost Cities 3.0.0. Never call its generator or its static layout caches.
@@ -25,10 +28,17 @@ final class LostWilderness {
     static final String ROOT = "mcjty.lostcities.dimensions.world.";
     static final String PROVIDER = ROOT + "LostWorldProvider";
     private static final String BETTER = "com.yungnickyoung.minecraft.bettercaves.world.";
+    private static final String BETTER_ROOT = "com.yungnickyoung.minecraft.bettercaves.";
+    private static final Field MAP_GEN_WORLD = ReflectionHelper.findField(MapGenBase.class, "world", "field_75039_c");
     final long seed;
     final NoiseGeneratorOctaves low, high, main, depth;
     final NoiseGeneratorPerlin surface;
     final MapGenBase caves, ravines;
+    private final Object liveCaves, liveRavines;
+    private final boolean betterCaves, betterRavines;
+    private boolean carversPrepared;
+    private Object sharedBetterConfig;
+    private Object sharedWaterRegion;
     final int mask, minRadius, maxRadius;
     final float cityChance;
     private final int groundLevel, railDungeonCeiling;
@@ -88,8 +98,107 @@ final class LostWilderness {
         main = noise(t, "mainPerlinNoise", NoiseGeneratorOctaves.class);
         depth = noise(t, "depthNoise", NoiseGeneratorOctaves.class);
         surface = noise(t, "surfaceNoise", NoiseGeneratorPerlin.class);
-        caves = (boolean) field(p, "GENERATE_CAVES") ? carver(field(gen, "caveGenerator"), true) : null;
-        ravines = (boolean) field(p, "GENERATE_RAVINES") ? carver(field(gen, "ravineGenerator"), false) : null;
+        liveCaves = (boolean) field(p, "GENERATE_CAVES") ? field(gen, "caveGenerator") : null;
+        liveRavines = (boolean) field(p, "GENERATE_RAVINES") ? field(gen, "ravineGenerator") : null;
+        caves = liveCaves != null ? carver(liveCaves, true) : null;
+        ravines = liveRavines != null ? carver(liveRavines, false) : null;
+        betterCaves = caves != null && caves.getClass().getName().equals(BETTER + "MapGenBetterCaves");
+        betterRavines = ravines != null && ravines.getClass().getName().equals(BETTER + "ravine.MapGenBetterRavine");
+        carversPrepared = !betterCaves && !betterRavines;
+    }
+
+    boolean carversReady() {
+        return carversPrepared;
+    }
+
+    /**
+     * 复用真实世界只读的 BetterCaves 配置与水体区控制器，避免每次搜索重复初始化并刷屏日志。
+     * 若真实世界尚未生成区块导致字段为空，则分步加载并在洞穴与峡谷间共享。
+     */
+    boolean stepPrepareCarvers(World simWorld) {
+        if (carversPrepared) {
+            return true;
+        }
+        try {
+            Class<?> utils = Class.forName(BETTER_ROOT + "util.BetterCavesUtils");
+            Method whitelisted = utils.getMethod("isDimensionWhitelisted", int.class);
+            int dim = simWorld.provider.getDimension();
+            if (!(boolean) whitelisted.invoke(null, dim)) {
+                carversPrepared = true;
+                return true;
+            }
+            if (sharedBetterConfig == null || sharedWaterRegion == null) {
+                if (sharedBetterConfig == null) {
+                    sharedBetterConfig = readIfPresent(liveCaves, "config");
+                    if (sharedBetterConfig == null) {
+                        sharedBetterConfig = readIfPresent(liveRavines, "config");
+                    }
+                }
+                if (sharedWaterRegion == null) {
+                    sharedWaterRegion = readIfPresent(liveCaves, "waterRegionController");
+                    if (sharedWaterRegion == null) {
+                        sharedWaterRegion = readIfPresent(liveRavines, "waterRegionController");
+                    }
+                }
+            }
+            if (sharedBetterConfig == null) {
+                Class<?> loader = Class.forName(BETTER_ROOT + "config.io.ConfigLoader");
+                sharedBetterConfig = loader.getMethod("loadConfigFromFileForDimension", int.class).invoke(null, dim);
+                return false;
+            }
+            Class<?> configType = Class.forName(BETTER_ROOT + "config.util.ConfigHolder");
+            if (sharedWaterRegion == null) {
+                Class<?> waterType = Class.forName(BETTER + "WaterRegionController");
+                sharedWaterRegion = waterType.getConstructor(World.class, configType)
+                    .newInstance(simWorld, sharedBetterConfig);
+                return false;
+            }
+            if (betterCaves) {
+                Class<?> caveCtrl = Class.forName(BETTER + "CaveCarverController");
+                Class<?> cavernCtrl = Class.forName(BETTER + "CavernCarverController");
+                Object cc = caveCtrl.getConstructor(World.class, configType).newInstance(simWorld, sharedBetterConfig);
+                Object cnc = cavernCtrl.getConstructor(World.class, configType)
+                    .newInstance(simWorld, sharedBetterConfig);
+                MAP_GEN_WORLD.set(caves, simWorld);
+                writeField(caves, "config", sharedBetterConfig);
+                writeField(caves, "waterRegionController", sharedWaterRegion);
+                writeField(caves, "caveCarverController", cc);
+                writeField(caves, "cavernCarverController", cnc);
+            }
+            if (betterRavines) {
+                MAP_GEN_WORLD.set(ravines, simWorld);
+                writeField(ravines, "config", sharedBetterConfig);
+                writeField(ravines, "waterRegionController", sharedWaterRegion);
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // 字段不匹配时退回原生 initialize()，不中断搜索。
+        }
+        carversPrepared = true;
+        return true;
+    }
+
+    private static Object readIfPresent(Object owner, String name) {
+        if (owner == null) {
+            return null;
+        }
+        try {
+            return field(owner, name);
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    private static void writeField(Object owner, String name, Object value) throws ReflectiveOperationException {
+        for (Class<?> c = owner.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(owner, value);
+                return;
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        throw new NoSuchFieldException(name);
     }
 
     private static float maxCityBiomeFactor(Object profile) throws ReflectiveOperationException {
