@@ -15,12 +15,14 @@ import com.shiver.structurecompasslegacy.simulation.GeneratorFactories;
 import com.shiver.structurecompasslegacy.simulation.SimulationScope;
 import com.shiver.structurecompasslegacy.simulation.SimulationSession;
 
+import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.biome.Biome;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.gen.IChunkGenerator;
 import net.minecraft.world.gen.structure.StructureBoundingBox;
 
 final class GctAdditionsTask implements SearchTask {
@@ -32,6 +34,7 @@ final class GctAdditionsTask implements SearchTask {
     private final long radiusSq;
 
     private SimulationSession simulation;
+    private PendingCandidate pending;
     private SearchTarget best;
     private long bestDistSq = Long.MAX_VALUE;
     private int generated;
@@ -64,16 +67,21 @@ final class GctAdditionsTask implements SearchTask {
 
     @Override
     public SearchStep advance(SearchBudget budget) {
-        while (regions.hasNext() && !budget.exhausted()) {
-            if (best != null && regions.minNextDistanceSq() >= bestDistSq) {
+        while ((pending != null || regions.hasNext()) && !budget.exhausted()) {
+            if (pending == null && best != null && regions.minNextDistanceSq() >= bestDistSq) {
                 return SearchStep.found(best);
             }
 
             long before = System.nanoTime();
             long elapsed;
             try {
-                inspectNextRegion();
+                if (pending != null) {
+                    inspectPendingChunk();
+                } else {
+                    inspectNextRegion();
+                }
             } catch (SearchLimitException limit) {
+                pending = null;
                 return SearchStep.limit(limit.getMessage());
             } finally {
                 elapsed = System.nanoTime() - before;
@@ -85,7 +93,7 @@ final class GctAdditionsTask implements SearchTask {
             }
         }
 
-        if (!regions.hasNext()) {
+        if (pending == null && !regions.hasNext()) {
             return best != null ? SearchStep.found(best) : SearchStep.exhausted();
         }
         return SearchStep.running();
@@ -117,33 +125,169 @@ final class GctAdditionsTask implements SearchTask {
                 }
             }
 
+            int originChunkX = candidate.originX >> 4;
+            int originChunkZ = candidate.originZ >> 4;
             simulation.world().beginCandidate();
-            Chunk rawChunk = simulation.world().getChunk(candidate.originX >> 4, candidate.originZ >> 4);
-            int surfaceY = findChunkSurfaceY(rawChunk, candidate.originX, candidate.originZ);
-            simulation.world().clearCandidate();
-            if (surfaceY < 0) {
-                return;
-            }
+            try {
+                Chunk rawChunk = simulation.world().getChunk(originChunkX, originChunkZ);
+                int surfaceY = findChunkSurfaceY(rawChunk, candidate.originX, candidate.originZ);
+                if (surfaceY < 0) {
+                    return;
+                }
 
-            int originY = surfaceY + structure.yOffset;
-            if (originY < 0 || originY + structure.maxRelY > 255) {
-                return;
-            }
+                int originY = surfaceY + structure.yOffset;
+                if (originY < 0 || originY + structure.maxRelY > 255) {
+                    return;
+                }
 
-            bestDistSq = distSq;
-            BlockPos targetPos = new BlockPos(
-                    candidate.targetX,
-                    originY + structure.targetOffsetY,
-                    candidate.targetZ);
-            StructureBoundingBox bounds = new StructureBoundingBox(
-                    candidate.originX,
-                    originY,
-                    candidate.originZ,
-                    candidate.originX + structure.sizeX - 1,
-                    originY + structure.maxRelY,
-                    candidate.originZ + structure.sizeZ - 1);
-            best = new SearchTarget(targetPos, bounds);
+                StructureBoundingBox bounds = new StructureBoundingBox(
+                        candidate.originX,
+                        originY,
+                        candidate.originZ,
+                        candidate.originX + structure.sizeX - 1,
+                        originY + structure.maxRelY,
+                        candidate.originZ + structure.sizeZ - 1);
+                if (structure.rejectsWater) {
+                    int maxWaterY = Math.max(bounds.maxY, simulation.world().getSeaLevel() - 1);
+                    if (containsWater(rawChunk, bounds, maxWaterY)) {
+                        return;
+                    }
+                    AlfheimCavityCheck cavityCheck = startCavityCheck(rawChunk, bounds, maxWaterY);
+                    PendingCandidate next = createPending(candidate, originY, distSq, bounds, maxWaterY,
+                            originChunkX, originChunkZ, cavityCheck);
+                    if (next != null) {
+                        pending = next;
+                        return;
+                    }
+                }
+
+                accept(candidate, originY, distSq, bounds);
+            } finally {
+                simulation.world().clearCandidate();
+            }
         }
+    }
+
+    private void inspectPendingChunk() {
+        PendingCandidate current = pending;
+        if (current.cavityCheck != null) {
+            AlfheimCavityCheck.Result result;
+            try (SimulationScope ignored = SimulationScope.enter()) {
+                result = current.cavityCheck.step();
+            }
+            if (result == AlfheimCavityCheck.Result.RUNNING) {
+                return;
+            }
+            if (result == AlfheimCavityCheck.Result.FLOODED) {
+                pending = null;
+                return;
+            }
+            current.cavityCheck = null;
+            if (current.nextIndex >= current.chunkCount) {
+                accept(current.candidate, current.originY, current.distSq, current.bounds);
+                pending = null;
+            }
+            return;
+        }
+
+        int index = current.nextIndex++;
+        int chunkX = current.chunkXs[index];
+        int chunkZ = current.chunkZs[index];
+
+        try (SimulationScope ignored = SimulationScope.enter()) {
+            simulation.world().beginCandidate();
+            try {
+                Chunk chunk = simulation.world().getChunk(chunkX, chunkZ);
+                if (containsWater(chunk, current.bounds, current.maxWaterY)) {
+                    pending = null;
+                    return;
+                }
+                current.cavityCheck = startCavityCheck(chunk, current.bounds, current.maxWaterY);
+            } finally {
+                simulation.world().clearCandidate();
+            }
+        }
+
+        if (current.cavityCheck == null && current.nextIndex >= current.chunkCount) {
+            accept(current.candidate, current.originY, current.distSq, current.bounds);
+            pending = null;
+        }
+    }
+
+    private AlfheimCavityCheck startCavityCheck(Chunk chunk, StructureBoundingBox bounds, int maxWaterY) {
+        IChunkGenerator generator = simulation.world().simulationChunks().chunkGenerator;
+        if (generator instanceof AlfheimTerrainGenerator) {
+            return AlfheimCavityCheck.create((AlfheimTerrainGenerator) generator, chunk, bounds, maxWaterY);
+        }
+        return null;
+    }
+
+    private void accept(GctAdditionsStructure.Candidate candidate, int originY, long distSq,
+            StructureBoundingBox bounds) {
+        bestDistSq = distSq;
+        BlockPos targetPos = new BlockPos(
+                candidate.targetX,
+                originY + structure.targetOffsetY,
+                candidate.targetZ);
+        best = new SearchTarget(targetPos, bounds);
+    }
+
+    private static PendingCandidate createPending(
+            GctAdditionsStructure.Candidate candidate,
+            int originY,
+            long distSq,
+            StructureBoundingBox bounds,
+            int maxWaterY,
+            int checkedChunkX,
+            int checkedChunkZ,
+            AlfheimCavityCheck cavityCheck) {
+        int minChunkX = bounds.minX >> 4;
+        int maxChunkX = bounds.maxX >> 4;
+        int minChunkZ = bounds.minZ >> 4;
+        int maxChunkZ = bounds.maxZ >> 4;
+        int totalChunks = (maxChunkX - minChunkX + 1) * (maxChunkZ - minChunkZ + 1);
+        int remaining = Math.max(0, totalChunks - 1);
+        if (remaining == 0 && cavityCheck == null) {
+            return null;
+        }
+
+        int[] chunkXs = new int[remaining];
+        int[] chunkZs = new int[remaining];
+        int count = 0;
+        for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+            for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                if (cx == checkedChunkX && cz == checkedChunkZ) {
+                    continue;
+                }
+                chunkXs[count] = cx;
+                chunkZs[count] = cz;
+                count++;
+            }
+        }
+        return count == 0 && cavityCheck == null ? null
+                : new PendingCandidate(candidate, originY, distSq, bounds, maxWaterY, chunkXs, chunkZs, count, cavityCheck);
+    }
+
+    private static boolean containsWater(Chunk chunk, StructureBoundingBox bounds, int maxWaterY) {
+        int chunkMinX = chunk.x << 4;
+        int chunkMinZ = chunk.z << 4;
+        int startX = Math.max(bounds.minX, chunkMinX);
+        int endX = Math.min(bounds.maxX, chunkMinX + 15);
+        int startZ = Math.max(bounds.minZ, chunkMinZ);
+        int endZ = Math.min(bounds.maxZ, chunkMinZ + 15);
+        int endY = Math.min(maxWaterY, 255);
+        for (int x = startX; x <= endX; x++) {
+            int localX = x & 15;
+            for (int z = startZ; z <= endZ; z++) {
+                int localZ = z & 15;
+                for (int y = bounds.minY; y <= endY; y++) {
+                    if (chunk.getBlockState(localX, y, localZ).getMaterial() == Material.WATER) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static int findChunkSurfaceY(Chunk chunk, int worldX, int worldZ) {
@@ -191,11 +335,47 @@ final class GctAdditionsTask implements SearchTask {
 
     @Override
     public void close() {
+        pending = null;
         if (simulation != null) {
             generated += simulation.generatedChunks();
             peakCached = Math.max(peakCached, simulation.peakCachedChunks());
             simulation.close();
             simulation = null;
+        }
+    }
+
+    private static final class PendingCandidate {
+
+        private final GctAdditionsStructure.Candidate candidate;
+        private final int originY;
+        private final long distSq;
+        private final StructureBoundingBox bounds;
+        private final int maxWaterY;
+        private final int[] chunkXs;
+        private final int[] chunkZs;
+        private final int chunkCount;
+        private int nextIndex;
+        private AlfheimCavityCheck cavityCheck;
+
+        private PendingCandidate(
+                GctAdditionsStructure.Candidate candidate,
+                int originY,
+                long distSq,
+                StructureBoundingBox bounds,
+                int maxWaterY,
+                int[] chunkXs,
+                int[] chunkZs,
+                int chunkCount,
+                AlfheimCavityCheck cavityCheck) {
+            this.candidate = candidate;
+            this.originY = originY;
+            this.distSq = distSq;
+            this.bounds = bounds;
+            this.maxWaterY = maxWaterY;
+            this.chunkXs = chunkXs;
+            this.chunkZs = chunkZs;
+            this.chunkCount = chunkCount;
+            this.cavityCheck = cavityCheck;
         }
     }
 

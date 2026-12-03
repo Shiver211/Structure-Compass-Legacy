@@ -20,6 +20,17 @@ public final class ModConstructor<T> {
         }
     }
 
+    public static <T> ModConstructor<T> bindDeclared(String name, Class<T> type, Class<?>... parameters) {
+        try {
+            Class<? extends T> implementation = type(name).asSubclass(type);
+            Constructor<? extends T> constructor = implementation.getDeclaredConstructor(parameters);
+            constructor.setAccessible(true);
+            return new ModConstructor<>(constructor);
+        } catch (ReflectiveOperationException exception) {
+            throw new IllegalStateException("Cannot bind constructor: " + name, exception);
+        }
+    }
+
     public static Class<?> type(String name) {
         try {
             return Class.forName(name);

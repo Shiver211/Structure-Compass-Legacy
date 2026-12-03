@@ -19,6 +19,16 @@ public final class ModMethod {
         }
     }
 
+    public static ModMethod bindDeclared(Class<?> owner, String name, Class<?>... parameters) {
+        try {
+            Method declared = owner.getDeclaredMethod(name, parameters);
+            declared.setAccessible(true);
+            return new ModMethod(declared);
+        } catch (ReflectiveOperationException exception) {
+            throw new IllegalStateException("Cannot bind method: " + owner.getName() + "." + name, exception);
+        }
+    }
+
     public Object call(Object owner, Object... arguments) {
         try {
             return method.invoke(owner, arguments);

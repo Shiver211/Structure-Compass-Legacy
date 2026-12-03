@@ -19,7 +19,8 @@ enum GctAdditionsStructure {
             29,
             14,
             3,
-            14),
+            14,
+            false),
     REVERSED_DUNGEON(
             "reversed_dungeon",
             GctAdditionsModule.ALFHEIM_PROVIDER,
@@ -29,13 +30,14 @@ enum GctAdditionsStructure {
             42001L,
             14,
             15,
-            -50,
+            -47,
             17,
             54,
             16,
             4,
             0,
-            3),
+            3,
+            true),
     ELVEN_POST(
             "elven_post",
             GctAdditionsModule.ALFHEIM_PROVIDER,
@@ -51,7 +53,8 @@ enum GctAdditionsStructure {
             14,
             6,
             1,
-            7);
+            7,
+            true);
 
     private static final long REGION_PRIME_X = 341873128712L;
     private static final long REGION_PRIME_Z = 132897987541L;
@@ -71,6 +74,7 @@ enum GctAdditionsStructure {
     final int targetOffsetX;
     final int targetOffsetY;
     final int targetOffsetZ;
+    final boolean rejectsWater;
 
     GctAdditionsStructure(
             String id,
@@ -87,7 +91,8 @@ enum GctAdditionsStructure {
             int sizeZ,
             int targetOffsetX,
             int targetOffsetY,
-            int targetOffsetZ) {
+            int targetOffsetZ,
+            boolean rejectsWater) {
         this.id = id;
         this.providerClass = providerClass;
         this.biomeClass = biomeClass;
@@ -103,6 +108,7 @@ enum GctAdditionsStructure {
         this.targetOffsetX = targetOffsetX;
         this.targetOffsetY = targetOffsetY;
         this.targetOffsetZ = targetOffsetZ;
+        this.rejectsWater = rejectsWater;
     }
 
     int minTargetX(int regionX) {

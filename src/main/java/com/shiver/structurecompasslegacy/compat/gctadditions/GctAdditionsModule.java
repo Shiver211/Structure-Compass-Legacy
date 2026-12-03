@@ -6,11 +6,13 @@ import com.shiver.structurecompasslegacy.api.CompatModule;
 import com.shiver.structurecompasslegacy.api.StructureRegistry;
 import com.shiver.structurecompasslegacy.compat.ModConstructor;
 import com.shiver.structurecompasslegacy.compat.ModFields;
+import com.shiver.structurecompasslegacy.compat.ModMethod;
 import com.shiver.structurecompasslegacy.compat.ModuleRegistration;
 import com.shiver.structurecompasslegacy.simulation.GeneratorFactories;
 
 import net.minecraft.world.World;
 import net.minecraft.world.biome.Biome;
+import net.minecraft.world.chunk.ChunkPrimer;
 import net.minecraft.world.gen.IChunkGenerator;
 
 public final class GctAdditionsModule implements CompatModule {
@@ -33,11 +35,8 @@ public final class GctAdditionsModule implements CompatModule {
         registerGenerator(
                 WARPED_PROVIDER,
                 DIMENSIONS + "WorldWarpedRuin",
-                DIMENSIONS + "WorldWarpedRuin$ChunkProviderModded");
-        registerGenerator(
-                ALFHEIM_PROVIDER,
-                DIMENSIONS + "WorldAlfheim",
-                DIMENSIONS + "WorldAlfheim$ChunkProviderModded");
+                DIMENSIONS + "WarpedRuinChunkGenerator");
+        registerAlfheimGenerator();
 
         ModuleRegistration warped = new ModuleRegistration(registry, modId(), WARPED_PROVIDER);
         ModuleRegistration alfheim = new ModuleRegistration(registry, modId(), ALFHEIM_PROVIDER);
@@ -50,9 +49,26 @@ public final class GctAdditionsModule implements CompatModule {
         }
     }
 
+    private static void registerAlfheimGenerator() {
+        IntSupplier dimId = ModFields.integer(DIMENSIONS + "WorldAlfheim", "DIMID");
+        ModConstructor<IChunkGenerator> terrain = ModConstructor.bindDeclared(
+                DIMENSIONS + "WorldAlfheim$ChunkProviderModded", IChunkGenerator.class, World.class, long.class);
+        ModMethod generateTerrain = ModMethod.bindDeclared(
+                terrain.type(), "generateTerrain", int.class, int.class, Biome[].class);
+        ModMethod replaceReversedForestStone = ModMethod.bindDeclared(
+                terrain.type(), "replaceReversedForestStone", ChunkPrimer.class, Biome[].class);
+        GeneratorFactories.register(
+                ALFHEIM_PROVIDER,
+                world -> new AlfheimTerrainGenerator(
+                        world,
+                        terrain.create(world, world.getSeed() - dimId.getAsInt()),
+                        generateTerrain,
+                        replaceReversedForestStone));
+    }
+
     private static void registerGenerator(String providerClass, String dimensionClass, String generatorClass) {
         IntSupplier dimId = ModFields.integer(dimensionClass, "DIMID");
-        ModConstructor<IChunkGenerator> terrain = ModConstructor.bind(
+        ModConstructor<IChunkGenerator> terrain = ModConstructor.bindDeclared(
                 generatorClass, IChunkGenerator.class, World.class, long.class);
         GeneratorFactories.register(
                 providerClass, world -> terrain.create(world, world.getSeed() - dimId.getAsInt()));
